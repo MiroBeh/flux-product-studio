@@ -1,8 +1,9 @@
-"""Edit product photos into on-brand scenes with the FLUX.2 [pro] API."""
+"""Edit product photos into on-brand scenes with the FLUX 3.1 Image API."""
 
 import argparse
 import base64
 import csv
+import io
 import os
 import random
 import sys
@@ -12,14 +13,17 @@ from pathlib import Path
 
 import requests
 import yaml
-from PIL import Image
+from PIL import Image, ImageOps
 
-API_URL = "https://api.bfl.ai/v1/flux-2-pro"
+API_URL = "https://api.bfl.ai/v1/flux-3.1-image"
+SCENES_FILE = Path(__file__).with_name("scenes.yaml")
 RETRY_STATUS = {429, 500, 503}
 MAX_RETRIES = 5
 POLL_INTERVAL_S = 0.5
 POLL_TIMEOUT_S = 180
-DONE = {"Ready", "Request Moderated", "Content Moderated", "Error", "Failed", "Task not found"}
+MAX_INPUT_PX = 2048  # keeps the base64 upload small, far under the 20 MB per image limit
+DONE = {"Ready", "Request Moderated", "Content Moderated", "Error", "Failed", "Task not found",
+        "No Card Generated"}  # anything else (Pending, Reasoning, Generating) means keep polling
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
 
 
@@ -28,17 +32,32 @@ class OutOfCredits(Exception):
 
 
 def call_api(method, url, **kwargs):
-    """Call the BFL API, retrying rate limits and server errors with backoff."""
+    """Call the BFL API, retrying network errors, rate limits and server errors with backoff."""
     headers = {"x-key": os.environ["BFL_API_KEY"], "accept": "application/json"}
     for attempt in range(MAX_RETRIES):
-        resp = requests.request(method, url, headers=headers, timeout=30, **kwargs)
-        if resp.status_code == 402:
-            raise OutOfCredits(resp.text)
-        if resp.status_code not in RETRY_STATUS:
-            break
+        try:
+            resp = requests.request(method, url, headers=headers, timeout=30, **kwargs)
+        except (requests.ConnectionError, requests.Timeout):
+            if attempt == MAX_RETRIES - 1:
+                raise
+        else:
+            if resp.status_code == 402:
+                raise OutOfCredits(resp.text)
+            if resp.status_code not in RETRY_STATUS:
+                break
         time.sleep(2**attempt + random.random())
     resp.raise_for_status()
     return resp.json()
+
+
+def encode_image(path):
+    """Upright, at most MAX_INPUT_PX, re-saved as JPEG so EXIF (GPS) is not sent. Returns base64."""
+    with Image.open(path) as img:
+        img = ImageOps.exif_transpose(img).convert("RGB")
+    img.thumbnail((MAX_INPUT_PX, MAX_INPUT_PX))
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=95)
+    return base64.b64encode(buf.getvalue()).decode()
 
 
 def poll(polling_url):
@@ -52,22 +71,24 @@ def poll(polling_url):
     return {"status": "Timeout"}
 
 
-def run_job(image_path, scene, prompt, out_dir, seed):
+def new_row(image_path, scene, status=""):
+    return {"input": image_path.name, "scene": scene,
+            "status": status, "latency_s": "", "credits": "", "output": ""}
+
+
+def run_job(image_path, scene, prompt, out_dir):
     """Submit one image x scene, wait for it, save the output. Returns a report row."""
-    row = {"input": image_path.name, "scene": scene, "seed": seed,
-           "status": "", "latency_s": "", "credits": "", "output": ""}
+    row = new_row(image_path, scene)
     start = time.monotonic()
     try:
         job = call_api("POST", API_URL, json={
-            "prompt": prompt,
-            "input_image": base64.b64encode(image_path.read_bytes()).decode(),
-            "seed": seed,
+            "prompt": prompt, "images": [encode_image(image_path)],
         })
         row["credits"] = job.get("cost", "")
         result = poll(job["polling_url"])
         row["status"] = result["status"]
         if result["status"] == "Ready":
-            # The signed URL expires after 10 minutes, so download right away.
+            # The signed URL expires after 1 hour, so download right away.
             image = requests.get(result["result"]["sample"], timeout=60)
             image.raise_for_status()
             out_path = out_dir / f"{image_path.stem}_{scene}.jpg"
@@ -75,6 +96,8 @@ def run_job(image_path, scene, prompt, out_dir, seed):
             row["output"] = out_path.name
     except requests.HTTPError as err:  # 400/422, or retries used up
         row["status"] = f"HTTP {err.response.status_code}"
+    except (requests.RequestException, KeyError, ValueError) as err:  # network, odd response
+        row["status"] = f"failed: {type(err).__name__}"
     row["latency_s"] = round(time.monotonic() - start, 1)
     return row
 
@@ -87,13 +110,23 @@ def contact_sheet(rows, input_dir, out_dir, thumb=256):
             by_input.setdefault(row["input"], []).append(out_dir / row["output"])
     if not by_input:
         return None
-    cols = 1 + max(len(outputs) for outputs in by_input.values())
-    sheet = Image.new("RGB", (cols * thumb, len(by_input) * thumb), "white")
-    for y, (name, outputs) in enumerate(sorted(by_input.items())):
-        for x, path in enumerate([input_dir / name, *sorted(outputs)]):
+    grid = []
+    for name, outputs in sorted(by_input.items()):
+        line = []
+        for path in [input_dir / name, *sorted(outputs)]:
             with Image.open(path) as img:
-                img.thumbnail((thumb, thumb))
-                sheet.paste(img.convert("RGB"), (x * thumb, y * thumb))
+                img = ImageOps.exif_transpose(img).convert("RGB")
+            img.thumbnail((thumb, thumb))
+            line.append(img)
+        grid.append(line)
+    # Cells sized to the largest thumbnail, so portrait photos leave no white gaps.
+    cell_w = max(img.width for line in grid for img in line)
+    cell_h = max(img.height for line in grid for img in line)
+    cols = max(len(line) for line in grid)
+    sheet = Image.new("RGB", (cols * cell_w, len(grid) * cell_h), "white")
+    for y, line in enumerate(grid):
+        for x, img in enumerate(line):
+            sheet.paste(img, (x * cell_w, y * cell_h))
     path = out_dir / "contact-sheet.jpg"
     sheet.save(path, quality=90)
     return path
@@ -103,30 +136,29 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input_dir", type=Path)
     parser.add_argument("--scenes", required=True, help="comma-separated names from scenes.yaml")
-    parser.add_argument("--scenes-file", type=Path, default=Path(__file__).with_name("scenes.yaml"))
     parser.add_argument("--out", type=Path, default=Path("output"))
     parser.add_argument("--workers", type=int, default=4, help="parallel jobs (API limit: 24)")
-    parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
 
     if "BFL_API_KEY" not in os.environ:
         parser.error("set BFL_API_KEY")
     if not 1 <= args.workers <= 24:
         parser.error("--workers must be between 1 and 24")
-    all_scenes = yaml.safe_load(args.scenes_file.read_text())
+    all_scenes = yaml.safe_load(SCENES_FILE.read_text())
     scenes = args.scenes.split(",")
     unknown = [s for s in scenes if s not in all_scenes]
     if unknown:
         parser.error(f"unknown scenes: {', '.join(unknown)}")
     images = sorted(p for p in args.input_dir.iterdir() if p.suffix.lower() in IMAGE_SUFFIXES)
     if not images:
-        parser.error(f"no images in {args.input_dir}")
+        parser.error(f"no .jpg/.png/.webp images in {args.input_dir} (export HEIC photos as JPEG)")
     args.out.mkdir(parents=True, exist_ok=True)
 
+    jobs = [(img, s) for img in images for s in scenes]
     rows = []
     with ThreadPoolExecutor(args.workers) as pool:
-        futures = [pool.submit(run_job, img, s, all_scenes[s]["prompt"], args.out, args.seed)
-                   for img in images for s in scenes]
+        futures = [pool.submit(run_job, img, s, all_scenes[s]["prompt"], args.out)
+                   for img, s in jobs]
         try:
             for future in as_completed(futures):
                 row = future.result()
@@ -135,11 +167,12 @@ def main(argv=None):
         except OutOfCredits:
             print("Out of credits (402): stopping, keeping finished results.", file=sys.stderr)
             pool.shutdown(cancel_futures=True)  # waits for running jobs, drops queued ones
-            rows = [f.result() for f in futures
-                    if not f.cancelled() and f.exception() is None]
+            rows = [f.result() if not f.cancelled() and f.exception() is None
+                    else new_row(img, s, "skipped: out of credits")
+                    for (img, s), f in zip(jobs, futures)]
 
     with open(args.out / "report.csv", "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=rows[0].keys() if rows else ["input"])
+        writer = csv.DictWriter(f, fieldnames=rows[0].keys())
         writer.writeheader()
         writer.writerows(sorted(rows, key=lambda r: (r["input"], r["scene"])))
     contact_sheet(rows, args.input_dir, args.out)
