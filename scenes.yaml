@@ -1,0 +1,12 @@
+studio-white:
+  prompt: >
+    Place the product on a seamless white studio background with soft
+    shadows. Keep the product, its shape, label and colours exactly as they are.
+kitchen-counter:
+  prompt: >
+    Place the product on a light oak kitchen counter in morning light,
+    shallow depth of field. Keep the product exactly as it is.
+outdoor:
+  prompt: >
+    Place the product on a flat stone in a sunny garden, natural light,
+    blurred greenery behind. Keep the product exactly as it is.
