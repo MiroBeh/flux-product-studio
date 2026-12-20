@@ -1,5 +1,7 @@
 # flux-product-studio
 
+[![test](https://github.com/MiroBeh/flux-product-studio/actions/workflows/test.yml/badge.svg)](https://github.com/MiroBeh/flux-product-studio/actions/workflows/test.yml)
+
 Turn plain product photos into on-brand marketing shots with the **FLUX 3.1 Image** editing API from Black Forest Labs.
 
 You drop a folder of product photos in, pick one or more brand scenes ("studio white", "kitchen counter", "outdoor"), and get back the edited images, a before/after contact sheet and a CSV report with cost and latency per image.
